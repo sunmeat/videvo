@@ -23,7 +23,13 @@ public final class MainActivity extends ComponentActivity {
     private TextView status, detail;
     private Button action, lens;
     private Spinner resolution, fps;
-    private Switch stabilize;
+    private Switch stabilize, hdr;
+    private Camera idleCamera;
+    private Button torchButton;
+    private SeekBar zoomBar, exposureBar;
+    private TextView zoomLabel, exposureLabel;
+    private boolean torchOn=false, syncing=false;
+    private Camera controlsCamera;
     private ProgressBar meter;
     private PreviewView viewfinder;
     private ProcessCameraProvider provider;
@@ -41,9 +47,10 @@ public final class MainActivity extends ComponentActivity {
             action.setText(busy?"■   Stop & save":"●   Record");
             action.setEnabled(!starting);
             lens.setEnabled(!busy);
-            resolution.setEnabled(!busy); fps.setEnabled(!busy); stabilize.setEnabled(!busy);
+            resolution.setEnabled(!busy); fps.setEnabled(!busy); stabilize.setEnabled(!busy); hdr.setEnabled(!busy);
+            syncControls();
             meter.setProgress(active?RecordingService.audioLevel:0);
-            detail.setText(active?String.format(java.util.Locale.ROOT,"%.1f MB  ·  %s",RecordingService.bytes/1048576.0,RecordingService.audioSilenced?"MIC unavailable":"MIC"): "Music-friendly recording · SDR");
+            detail.setText(active?String.format(java.util.Locale.ROOT,"%.1f MB  ·  %s  ·  %s",RecordingService.bytes/1048576.0,RecordingService.audioSilenced?"MIC unavailable":"MIC",RecordingService.format): "Music-friendly recording · SDR");
             if(!busy && idlePreview==null && resumed && provider!=null && hasPermissions()) startIdlePreview();
             handler.postDelayed(this,250);
         }
@@ -67,6 +74,7 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout.LayoutParams fp=new LinearLayout.LayoutParams(-1,0,1);fp.topMargin=dp(14);fp.bottomMargin=dp(12);root.addView(frame,fp);
         viewfinder=new PreviewView(this);viewfinder.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
         viewfinder.setScaleType(PreviewView.ScaleType.FIT_CENTER);frame.addView(viewfinder,new FrameLayout.LayoutParams(-1,-1));
+        viewfinder.setOnTouchListener((v,e)->{if(e.getAction()==MotionEvent.ACTION_UP){Camera c=selectedCamera();if(c!=null){MeteringPoint p=viewfinder.getMeteringPointFactory().createPoint(e.getX(),e.getY());c.getCameraControl().startFocusAndMetering(new FocusMeteringAction.Builder(p).build());v.performClick();}return true;}return true;});
         status=text("Ready",18,WHITE);status.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);status.setBackground(round(0xbf101116,12));status.setPadding(dp(12),dp(8),dp(12),dp(8));
         FrameLayout.LayoutParams badge=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.START);badge.setMargins(dp(12),dp(12),dp(12),dp(12));frame.addView(status,badge);
         LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setBackground(round(PANEL,18));panel.setPadding(dp(12),dp(8),dp(12),dp(8));root.addView(panel);
@@ -75,20 +83,25 @@ public final class MainActivity extends ComponentActivity {
         resolution.setSelection(Math.max(0,Math.min(3,getPreferences(0).getInt("quality",0))));fps.setSelection(Math.max(0,Math.min(2,getPreferences(0).getInt("fps",0))));
         controls.addView(resolution,new LinearLayout.LayoutParams(0,dp(48),1));controls.addView(fps,new LinearLayout.LayoutParams(0,dp(48),1));panel.addView(controls);
         stabilize=new Switch(this);stabilize.setText("Stabilization when supported");stabilize.setTextColor(WHITE);stabilize.setChecked(getPreferences(0).getBoolean("stabilize",true));panel.addView(stabilize);
+        hdr=new Switch(this);hdr.setText("HDR HLG10 · if supported");hdr.setTextColor(WHITE);hdr.setChecked(getPreferences(0).getBoolean("hdr",false));panel.addView(hdr);
+        LinearLayout zoomRow=new LinearLayout(this);zoomLabel=text("Zoom",12,MUTED);zoomRow.addView(zoomLabel,new LinearLayout.LayoutParams(dp(85),-2));zoomBar=new SeekBar(this);zoomBar.setMax(100);zoomRow.addView(zoomBar,new LinearLayout.LayoutParams(0,dp(32),1));torchButton=button("Light",BG);zoomRow.addView(torchButton,new LinearLayout.LayoutParams(dp(72),dp(36)));panel.addView(zoomRow);
+        LinearLayout evRow=new LinearLayout(this);exposureLabel=text("EV 0",12,MUTED);evRow.addView(exposureLabel,new LinearLayout.LayoutParams(dp(85),-2));exposureBar=new SeekBar(this);evRow.addView(exposureBar,new LinearLayout.LayoutParams(0,dp(32),1));panel.addView(evRow);
+        zoomBar.setOnSeekBarChangeListener(listener(true));exposureBar.setOnSeekBarChangeListener(listener(false));torchButton.setOnClickListener(v->{Camera c=selectedCamera();if(c!=null&&c.getCameraInfo().hasFlashUnit()){torchOn=!torchOn;c.getCameraControl().enableTorch(torchOn);torchButton.setText(torchOn?"Light on":"Light");}});
         detail=text("",12,MUTED);panel.addView(detail);
         meter=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);meter.setMax(100);meter.setProgressTintList(ColorStateList.valueOf(0xff69d8ae));panel.addView(meter,new LinearLayout.LayoutParams(-1,dp(8)));
         LinearLayout buttons=new LinearLayout(this);buttons.setPadding(0,dp(12),0,0);root.addView(buttons);
-        lens=button(front?"Front":"Rear",PANEL);lens.setOnClickListener(v->{front=!front;lens.setText(front?"Front":"Rear");stopIdlePreview();startIdlePreview();});
+        lens=button(front?"Front":"Rear",PANEL);lens.setOnClickListener(v->{front=!front;torchOn=false;lens.setText(front?"Front":"Rear");stopIdlePreview();startIdlePreview();});
         buttons.addView(lens,new LinearLayout.LayoutParams(dp(92),dp(56)));
         action=button("●   Record",RED);LinearLayout.LayoutParams ap=new LinearLayout.LayoutParams(0,dp(56),1);ap.leftMargin=dp(8);buttons.addView(action,ap);
         action.setOnClickListener(v->{
             if(RecordingService.active){startService(new Intent(this,RecordingService.class).setAction(RecordingService.STOP));return;}
             if(!hasPermissions()){requestPermissions(permissions,1);return;}
-            getPreferences(0).edit().putBoolean("front",front).putInt("quality",resolution.getSelectedItemPosition()).putInt("fps",fps.getSelectedItemPosition()).putBoolean("stabilize",stabilize.isChecked()).apply();
+            getPreferences(0).edit().putBoolean("front",front).putInt("quality",resolution.getSelectedItemPosition()).putInt("fps",fps.getSelectedItemPosition()).putBoolean("stabilize",stabilize.isChecked()).putBoolean("hdr",hdr.isChecked()).apply();
+            Camera old=selectedCamera();ZoomState zs=old==null?null:old.getCameraInfo().getZoomState().getValue();float zoom=zs==null?1f:zs.getZoomRatio();int ev=old==null?0:old.getCameraInfo().getExposureState().getExposureCompensationIndex();
             starting=true;startTime=SystemClock.elapsedRealtime();stopIdlePreview();
             RecordingService.showPreview(viewfinder.getSurfaceProvider());
             int rate=fps.getSelectedItemPosition()==1?30:fps.getSelectedItemPosition()==2?60:0;
-            Intent i=new Intent(this,RecordingService.class).setAction(RecordingService.START).putExtra("front",front).putExtra("rotation",getDisplay().getRotation()).putExtra("quality",resolution.getSelectedItemPosition()).putExtra("fps",rate).putExtra("stabilize",stabilize.isChecked());
+            Intent i=new Intent(this,RecordingService.class).setAction(RecordingService.START).putExtra("front",front).putExtra("rotation",getDisplay().getRotation()).putExtra("quality",resolution.getSelectedItemPosition()).putExtra("fps",rate).putExtra("stabilize",stabilize.isChecked()).putExtra("hdr",hdr.isChecked()).putExtra("zoom",zoom).putExtra("ev",ev).putExtra("torch",torchOn);
             try{startForegroundService(i);}catch(RuntimeException e){starting=false;status.setText(e.getMessage());}
         });
         root.addView(text("Background recording · stop from notification",12,MUTED));
@@ -103,10 +116,28 @@ public final class MainActivity extends ComponentActivity {
         if(!resumed||provider==null||RecordingService.active||starting||idlePreview!=null||!hasPermissions())return;
         try{
             idlePreview=new Preview.Builder().build();idlePreview.setSurfaceProvider(viewfinder.getSurfaceProvider());
-            provider.bindToLifecycle(this,front?CameraSelector.DEFAULT_FRONT_CAMERA:CameraSelector.DEFAULT_BACK_CAMERA,idlePreview);
+            idleCamera=provider.bindToLifecycle(this,front?CameraSelector.DEFAULT_FRONT_CAMERA:CameraSelector.DEFAULT_BACK_CAMERA,idlePreview);
+            syncControls();
         }catch(Exception e){idlePreview=null;status.setText("Preview unavailable");}
     }
-    private void stopIdlePreview(){if(provider!=null&&idlePreview!=null)provider.unbind(idlePreview);idlePreview=null;}
+    private void stopIdlePreview(){if(provider!=null&&idlePreview!=null)provider.unbind(idlePreview);idlePreview=null;idleCamera=null;}
+    private Camera selectedCamera(){return RecordingService.active?RecordingService.recordingCamera():idleCamera;}
+    private void syncControls(){
+        Camera c=selectedCamera();boolean ready=c!=null;zoomBar.setEnabled(ready);torchButton.setEnabled(ready&&c.getCameraInfo().hasFlashUnit());exposureBar.setEnabled(ready&&c.getCameraInfo().getExposureState().isExposureCompensationSupported());
+        if(c==controlsCamera)return;controlsCamera=c;if(!ready)return;
+        syncing=true;
+        ZoomState z=c.getCameraInfo().getZoomState().getValue();if(z!=null){zoomBar.setProgress(Math.round(z.getLinearZoom()*100));zoomLabel.setText(String.format(java.util.Locale.ROOT,"%.1f×",z.getZoomRatio()));}
+        ExposureState es=c.getCameraInfo().getExposureState();android.util.Range<Integer> er=es.getExposureCompensationRange();exposureBar.setMax(Math.max(0,er.getUpper()-er.getLower()));exposureBar.setProgress(es.getExposureCompensationIndex()-er.getLower());exposureLabel.setText("EV "+es.getExposureCompensationIndex());
+        torchOn=Integer.valueOf(TorchState.ON).equals(c.getCameraInfo().getTorchState().getValue());torchButton.setText(torchOn?"Light on":"Light");syncing=false;
+    }
+    private SeekBar.OnSeekBarChangeListener listener(boolean zoom){return new SeekBar.OnSeekBarChangeListener(){
+        public void onStartTrackingTouch(SeekBar b){}
+        public void onStopTrackingTouch(SeekBar b){}
+        public void onProgressChanged(SeekBar b,int p,boolean user){if(!user||syncing)return;Camera c=selectedCamera();if(c==null)return;
+            if(zoom){float f=p/100f;c.getCameraControl().setLinearZoom(f);ZoomState z=c.getCameraInfo().getZoomState().getValue();if(z!=null){float ratio=1f/(1f/z.getMinZoomRatio()+f*(1f/z.getMaxZoomRatio()-1f/z.getMinZoomRatio()));zoomLabel.setText(String.format(java.util.Locale.ROOT,"%.1f×",ratio));}}
+            else{ExposureState es=c.getCameraInfo().getExposureState();if(es.isExposureCompensationSupported()){int idx=es.getExposureCompensationRange().getLower()+p;c.getCameraControl().setExposureCompensationIndex(idx);exposureLabel.setText(String.format(java.util.Locale.ROOT,"EV %+.1f",idx*es.getExposureCompensationStep().floatValue()));}}
+        }
+    };}
     private boolean hasPermissions(){for(String p:permissions)if(checkSelfPermission(p)!=PackageManager.PERMISSION_GRANTED)return false;return true;}
     @Override public void onRequestPermissionsResult(int request,String[] names,int[] results){super.onRequestPermissionsResult(request,names,results);if(request==1&&hasPermissions())connectCamera();}
     @Override protected void onResume(){super.onResume();resumed=true;RecordingService.showPreview(viewfinder.getSurfaceProvider());connectCamera();handler.post(refresh);}

@@ -9,6 +9,8 @@ import androidx.camera.core.CameraSelector;
 import androidx.camera.core.Preview;
 import android.util.Range;
 import androidx.camera.core.Camera;
+import androidx.camera.core.DynamicRange;
+import androidx.camera.core.ZoomState;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.video.*;
 import androidx.core.content.ContextCompat;
@@ -24,6 +26,9 @@ public final class RecordingService extends LifecycleService {
     private static Preview.SurfaceProvider screen;
     private static RecordingService current;
     private Preview preview;
+    private Camera camera;
+    static volatile String format = "SDR";
+    static Camera recordingCamera() { return current == null ? null : current.camera; }
     static void showPreview(Preview.SurfaceProvider surface) {
         screen = surface;
         if (current != null && current.preview != null) current.preview.setSurfaceProvider(surface);
@@ -59,7 +64,7 @@ public final class RecordingService extends LifecycleService {
             NotificationManager manager = getSystemService(NotificationManager.class);
             manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Video recording", NotificationManager.IMPORTANCE_LOW));
             startForeground(NOTIFICATION, notification("Starting camera…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
-            startCamera(intent.getBooleanExtra("front", false), intent.getIntExtra("rotation", 0), intent.getIntExtra("quality", 0), intent.getIntExtra("fps", 0), intent.getBooleanExtra("stabilize", true));
+            startCamera(intent.getBooleanExtra("front", false), intent.getIntExtra("rotation", 0), intent.getIntExtra("quality", 0), intent.getIntExtra("fps", 0), intent.getBooleanExtra("stabilize", true), intent.getBooleanExtra("hdr", false), intent.getFloatExtra("zoom", 1f), intent.getIntExtra("ev", 0), intent.getBooleanExtra("torch", false));
         } catch (Exception e) { finish("Start failed: " + e.getMessage()); }
         return START_NOT_STICKY;
     }
@@ -71,7 +76,7 @@ public final class RecordingService extends LifecycleService {
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(new Notification.Action.Builder(null, "Stop and save", stop).build()).build();
     }
-    private void startCamera(boolean front, int rotation, int quality, int fps, boolean stabilize) {
+    private void startCamera(boolean front, int rotation, int quality, int fps, boolean stabilize, boolean hdr, float zoom, int ev, boolean torch) {
         ListenableFuture<ProcessCameraProvider> future = ProcessCameraProvider.getInstance(this);
         future.addListener(() -> {
             if (destroyed || stopping || !active) return;
@@ -83,21 +88,32 @@ public final class RecordingService extends LifecycleService {
                 QualitySelector qs = quality == 0 ? QualitySelector.from(Quality.HIGHEST) : QualitySelector.from(requested, FallbackStrategy.lowerQualityOrHigherThan(requested));
                 Recorder recorder = new Recorder.Builder().setQualitySelector(qs).build();
                 androidx.camera.core.CameraInfo info = selector.filter(provider.getAvailableCameraInfos()).get(0);
-                VideoCapture.Builder<Recorder> builder = new VideoCapture.Builder<>(recorder).setTargetRotation(rotation);
+                VideoCapabilities capabilities = Recorder.getVideoCapabilities(info);
+                DynamicRange range = hdr && capabilities.getSupportedDynamicRanges().contains(DynamicRange.HLG_10_BIT) ? DynamicRange.HLG_10_BIT : DynamicRange.SDR;
+                format = range.equals(DynamicRange.SDR) ? "SDR" : "HLG10";
+                VideoCapture.Builder<Recorder> builder = new VideoCapture.Builder<>(recorder).setTargetRotation(rotation).setDynamicRange(range);
                 if (fps != 0) builder.setTargetFrameRate(new Range<>(fps, fps));
                 if (stabilize && Recorder.getVideoCapabilities(info).isStabilizationSupported()) builder.setVideoStabilizationEnabled(true);
                 VideoCapture<Recorder> capture = builder.build();
                 preview = new Preview.Builder().setTargetRotation(rotation).build();
                 preview.setSurfaceProvider(screen);
                 try {
-                    provider.bindToLifecycle(this, selector, preview, capture);
+                    camera = provider.bindToLifecycle(this, selector, preview, capture);
                 } catch (IllegalArgumentException unsupported) {
                     provider.unbind(preview, capture);
                     // Prefer a valid video stream over unsupported requested FPS/stabilization.
                     capture = VideoCapture.withOutput(recorder);
                     capture.setTargetRotation(rotation);
-                    provider.bindToLifecycle(this, selector, preview, capture);
+                    camera = provider.bindToLifecycle(this, selector, preview, capture);
+                    format = "SDR · Auto FPS";
                     status = "Camera selected automatic FPS";
+                }
+                if (camera != null) {
+                    ZoomState zs = camera.getCameraInfo().getZoomState().getValue();
+                    if (zs != null) camera.getCameraControl().setZoomRatio(Math.max(zs.getMinZoomRatio(), Math.min(zs.getMaxZoomRatio(), zoom)));
+                    android.util.Range<Integer> er = camera.getCameraInfo().getExposureState().getExposureCompensationRange();
+                    if (camera.getCameraInfo().getExposureState().isExposureCompensationSupported()) camera.getCameraControl().setExposureCompensationIndex(Math.max(er.getLower(), Math.min(er.getUpper(), ev)));
+                    if (camera.getCameraInfo().hasFlashUnit()) camera.getCameraControl().enableTorch(torch);
                 }
                 ContentValues values = new ContentValues();
                 values.put(MediaStore.Video.Media.DISPLAY_NAME, "Videvo_" + System.currentTimeMillis() + ".mp4");
@@ -133,6 +149,7 @@ public final class RecordingService extends LifecycleService {
         stopping = true;
         status = message;
         active = false;
+        camera = null;
         if (provider != null) provider.unbindAll();
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
