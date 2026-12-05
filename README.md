@@ -1,7 +1,13 @@
 # Videvo
 **Record the vibe.** Native Android 16 camera recorder designed to coexist with music playback and multitasking.
 
-## v0.1.0
+## v0.2.0
+- Live viewfinder before and during recording, dark camera UI, saved preferences.
+- Auto / UHD / FHD / HD quality with fallback; automatic / 30 / 60 FPS requests; optional supported stabilization.
+- Live microphone level and recorded file size. Device capabilities determine actual recording format.
+- Android SDK setup in GitHub Actions.
+
+## Core features
 - CameraX, highest supported SDR video resolution, front/rear camera, microphone.
 - Explicit user-initiated recording with a camera + microphone foreground service and visible notification with Stop.
 - No audio focus requests, no internet permission, no hidden capture.
@@ -18,7 +24,7 @@ Open in Android Studio with Android SDK 36, JDK 17 and Gradle 8.13, or run `grad
 5. Open the saved clip and check image quality, ambient microphone audio, duration and orientation.
 
 ## Limitations
-This first prototype has no viewfinder, HDR controls, FPS control or direct internal playback audio capture. The microphone records ambient sound, including audible speaker music. Internal music capture would require explicit MediaProjection consent, source-app permission and an audio mixing pipeline. Calls, competing camera/microphone apps, thermal limits and manufacturer restrictions can interrupt capture. Real-device testing is required. Record only with appropriate consent.
+HDR, manual HEVC selection and direct internal playback audio capture are not yet implemented. Requested FPS is not guaranteed; the camera may fall back to automatic FPS. The microphone records ambient sound, including audible speaker music. Internal music capture would require explicit MediaProjection consent, source-app permission and an audio mixing pipeline. Calls, competing camera/microphone apps, thermal limits and manufacturer restrictions can interrupt capture. Real-device testing is required. Record only with appropriate consent.
 
 ## References
 - https://developer.android.com/develop/background-work/services/fgs/service-types
